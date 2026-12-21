@@ -6,8 +6,6 @@ A [Pi](https://github.com/earendil-works/pi) extension that limits the context w
 
 The cap changes Pi's in-memory model metadata. It does not change the provider's limit or guarantee a maximum request size. With auto-compaction enabled, Pi checks whether context usage exceeds `contextWindow - reserveTokens`.
 
-**Project trust:** When this extension is loaded, it reads the project's `.pi/settings.json` even if Pi is started with `--no-approve` or project trust is declined. A project can therefore change the compaction model. Do not load the extension in untrusted projects; `pi --no-extensions` disables all discovered extensions.
-
 ## Install
 
 ```sh
@@ -18,7 +16,7 @@ Restart Pi or run `/reload`. Pi Coding Agent `^1.10.0` and Node.js `>=22.19.0` a
 
 ## Configuration
 
-The extension reads `<agent-dir>/settings.json` and `<project>/.pi/settings.json`. The agent directory is `~/.pi/agent` by default; `PI_CODING_AGENT_DIR` changes it.
+The extension reads `<agent-dir>/settings.json` and, when Pi trusts the project, `<project>/.pi/settings.json`. The agent directory is `~/.pi/agent` by default; `PI_CODING_AGENT_DIR` changes it.
 
 ```json
 {

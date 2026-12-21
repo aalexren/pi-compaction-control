@@ -27,6 +27,67 @@ test("doctor reports healthy capabilities and the effective context window", asy
 	assert.match(notices, /window: 8,000/);
 });
 
+for (const projectTrusted of [true, false, null] as const) {
+	const mode = projectTrusted === true ? "approved" : projectTrusted === false ? "denied" : "undecided";
+	test(`${mode} project settings control caps and compaction only when trusted`, async (t) => {
+		const pi = await startPi(t, {
+			projectTrusted,
+			projectSettings: {
+				contextCap: { cap: 6000, matchPatterns: ["*"], notify: false },
+				compactionModel: { model: "local/second" },
+			},
+		});
+		const source = projectTrusted === true ? "project" : "global";
+		const expectedModel = projectTrusted === true ? "second" : "summary";
+		const checkSettings = async () => {
+			assert.equal((await pi.call({ type: "get_state" })).model?.contextWindow, projectTrusted === true ? 6000 : 8000);
+			const offset = pi.events.length;
+			await pi.command("/compaction-control-doctor");
+			const notices = pi.events.slice(offset)
+				.filter((event) => event.type === "extension_ui_request" && event.method === "notify")
+				.map((event) => event.message).join("\n");
+			assert.match(notices, new RegExp(`contextCap: .*\\(from ${source}\\)`));
+			assert.match(notices, new RegExp(`compactionModel: local/${expectedModel} \\(from ${source}\\)`));
+			await prepareConversation(pi);
+			const requestCount = pi.requests.length;
+			await pi.call({ type: "compact" });
+			assert.equal(pi.requests[requestCount]?.model, expectedModel);
+		};
+		await checkSettings();
+		await pi.command("/test-reload");
+		await checkSettings();
+	});
+}
+
+test("trusted project settings replace only the extension keys they define", async (t) => {
+	const pi = await startPi(t, {
+		projectTrusted: true,
+		projectSettings: { contextCap: { cap: 6000, matchPatterns: ["*"], notify: false } },
+	});
+	assert.equal((await pi.call({ type: "get_state" })).model?.contextWindow, 6000);
+	await prepareConversation(pi);
+	const requestCount = pi.requests.length;
+	await pi.call({ type: "compact" });
+	assert.equal(pi.requests[requestCount]?.model, "summary");
+});
+
+for (const projectTrusted of [true, false]) {
+	test(`compaction retry settings ${projectTrusted ? "use trusted" : "ignore untrusted"} project overrides`, async (t) => {
+		const pi = await startPi(t, {
+			projectTrusted,
+			projectSettings: { retry: { enabled: false } },
+			retry: { enabled: true, maxRetries: 1, baseDelayMs: 1 },
+			failSummaries: 1,
+		});
+		await prepareConversation(pi);
+		const requestCount = pi.requests.length;
+		const result = await pi.call({ type: "compact" });
+		assert.deepEqual(pi.requests.slice(requestCount).map((request) => request.model),
+			projectTrusted ? ["summary", "active"] : ["summary", "summary"]);
+		assert.match(result.summary, projectTrusted ? /Response from active model\./ : summaryText);
+	});
+}
+
 test("manual compaction uses the configured model, forwards instructions and falls back", async (t) => {
 	const pi = await startPi(t);
 	await prepareConversation(pi);

@@ -63,6 +63,7 @@ import {
 import type {
 	CompactionResult,
 	ExtensionAPI,
+	ExtensionContext,
 	SessionBeforeCompactEvent,
 } from "@earendil-works/pi-coding-agent";
 import type {
@@ -100,20 +101,25 @@ interface ResolvedConfig {
 	contextCap?: ContextCapConfig;
 	compactionModel?: CompactionModelConfig;
 }
+type SettingsContext = Pick<ExtensionContext, "cwd" | "isProjectTrusted">;
 
 // ─────────────────────────── config reading ────────────────────────────────
 // SettingsManager is Pi's settings loader. It honours PI_CODING_AGENT_DIR,
 // tilde expansion, CONFIG_DIR_NAME, and BOM. Extension keys survive on the
-// loaded objects. Project wins per top-level extension key, so keep this
-// explicit merge instead of the recursively merged built-in settings view.
-function readSettings(cwd: string): {
+// loaded objects. Trusted project settings win per top-level extension key,
+// so keep this explicit merge instead of Pi's recursively merged settings view.
+function createSessionSettingsManager(ctx: SettingsContext): SettingsManager {
+	return SettingsManager.create(ctx.cwd, getAgentDir(), { projectTrusted: ctx.isProjectTrusted() });
+}
+
+function readSettings(ctx: SettingsContext): {
 	global: ResolvedConfig;
 	project: ResolvedConfig;
 	config: ResolvedConfig;
 	errors: string[];
 } {
 	try {
-		const manager = SettingsManager.create(cwd);
+		const manager = createSessionSettingsManager(ctx);
 		const global = manager.getGlobalSettings() as ResolvedConfig;
 		const project = manager.getProjectSettings() as ResolvedConfig;
 		const merged = { ...global, ...project };
@@ -136,8 +142,8 @@ function readSettings(cwd: string): {
 	}
 }
 
-function readConfig(cwd: string): ResolvedConfig {
-	return readSettings(cwd).config;
+function readConfig(ctx: SettingsContext): ResolvedConfig {
+	return readSettings(ctx).config;
 }
 
 // ─────────────────────────── context cap logic ─────────────────────────────
@@ -226,15 +232,11 @@ const HIGH_THINKING_LEVELS = new Set(["high", "xhigh", "max"]);
  * Validate the compaction-model config against the summary budget and warn early.
  * Returns void; emits ui.notify warnings. Best-effort — never throws.
  */
-function validateCompactionConfig(ctx: {
-	modelRegistry: any;
-	model?: Model<any>;
-	ui: any;
-	hasUI: boolean;
-	cwd: string;
-}) {
+function validateCompactionConfig(
+	ctx: SettingsContext & Pick<ExtensionContext, "modelRegistry" | "model" | "ui" | "hasUI">,
+) {
 	if (!ctx.hasUI) return;
-	const cfg = effectiveCompactionModelCfg(ctx.cwd);
+	const cfg = effectiveCompactionModelCfg(ctx);
 	const spec = cfg?.model?.trim() ?? "";
 	const thinkingLevel = cfg?.thinkingLevel;
 	const isCurrent = CURRENT_MODEL_TOKENS.has(spec.toLowerCase());
@@ -248,7 +250,7 @@ function validateCompactionConfig(ctx: {
 		ctx.ui.notify(`compaction-control: ${msg}`, "warning");
 
 	// (0) Cap exceeds the compaction model's native context window, so it has no effect.
-	const capCfg = readConfig(ctx.cwd).contextCap ?? DEFAULT_CONTEXT_CAP;
+	const capCfg = readConfig(ctx).contextCap ?? DEFAULT_CONTEXT_CAP;
 	const capTarget = targetCapFor(model, capCfg);
 	if (
 		capTarget !== undefined &&
@@ -301,9 +303,9 @@ const warnedCapExceedsNative = new Set<string>();
 
 /** Effective compaction-model config: runtime override → settings.json default. */
 function effectiveCompactionModelCfg(
-	cwd: string,
+	ctx: SettingsContext,
 ): CompactionModelConfig | undefined {
-	return runtimeOverride ?? readConfig(cwd).compactionModel;
+	return runtimeOverride ?? readConfig(ctx).compactionModel;
 }
 
 /** Run Pi's native compact() with Pi's configured model registry stream. */
@@ -574,14 +576,10 @@ export default function (pi: ExtensionAPI) {
 	// not just sweep modelRegistry.getAvailable() — the agent's shouldCompact() reads
 	// this.model.contextWindow, which is a DIFFERENT object from the registry display
 	// models. Sweeping the registry alone does not trigger compaction earlier.
-	const applyOnStart = (ctx: {
-		modelRegistry: any;
-		model?: Model<any>;
-		ui: any;
-		hasUI: boolean;
-		cwd: string;
-	}) => {
-		const cfg = readConfig(ctx.cwd).contextCap ?? DEFAULT_CONTEXT_CAP;
+	const applyOnStart = (
+		ctx: SettingsContext & Pick<ExtensionContext, "modelRegistry" | "model" | "ui" | "hasUI">,
+	) => {
+		const cfg = readConfig(ctx).contextCap ?? DEFAULT_CONTEXT_CAP;
 		wrapMatchingProviders(ctx.modelRegistry, cfg);
 		// Cap silently. Startup toasts used to print the active window, which
 		// looked like a configured cap even when settings.json was never found.
@@ -610,16 +608,8 @@ export default function (pi: ExtensionAPI) {
 	pi.on("resources_discover", (_event, ctx) => applyOnStart(ctx));
 
 	// Pi can replace catalog models while online refreshes or runs are in progress.
-	const reapplyCaps = (ctx: {
-		modelRegistry: {
-			getAll: () => Model<any>[];
-			getAvailable: () => Model<any>[];
-			getProvider: (id: string) => Provider | undefined;
-		};
-		model?: Model<any>;
-		cwd: string;
-	}) => {
-		const cfg = readConfig(ctx.cwd).contextCap ?? DEFAULT_CONTEXT_CAP;
+	const reapplyCaps = (ctx: SettingsContext & Pick<ExtensionContext, "modelRegistry" | "model">) => {
+		const cfg = readConfig(ctx).contextCap ?? DEFAULT_CONTEXT_CAP;
 		wrapMatchingProviders(ctx.modelRegistry, cfg);
 		if (ctx.model) capModel(ctx.model, cfg);
 		applyCaps(ctx.modelRegistry, cfg);
@@ -631,7 +621,7 @@ export default function (pi: ExtensionAPI) {
 		const message = event.message;
 		if (message.role !== "assistant") return;
 		// Pi checks the physical response model, which may be a newly created copy.
-		const cfg = readConfig(ctx.cwd).contextCap ?? DEFAULT_CONTEXT_CAP;
+		const cfg = readConfig(ctx).contextCap ?? DEFAULT_CONTEXT_CAP;
 		activeCapConfig = cfg;
 		const model = ctx.modelRegistry.find(message.provider, message.model);
 		if (!model) return;
@@ -641,7 +631,7 @@ export default function (pi: ExtensionAPI) {
 
 	// Re-cap when the active model changes (new model may have a fresh native window).
 	pi.on("model_select", (event, ctx) => {
-		const cfg = readConfig(ctx.cwd).contextCap ?? DEFAULT_CONTEXT_CAP;
+		const cfg = readConfig(ctx).contextCap ?? DEFAULT_CONTEXT_CAP;
 		const model = event.model;
 		// Startup already capped the registry, so a switch often changes nothing.
 		// Still report the chosen model and configured cap; do not require a mutation.
@@ -665,7 +655,7 @@ export default function (pi: ExtensionAPI) {
 	// - "current" + thinkingLevel → resolve active model, run compact() with that level.
 	// - "provider/modelId" → resolve + run compact() with optional thinkingLevel.
 	pi.on("session_before_compact", async (event, ctx) => {
-		const cfg = effectiveCompactionModelCfg(ctx.cwd);
+		const cfg = effectiveCompactionModelCfg(ctx);
 		const spec = cfg?.model?.trim() ?? "";
 		const thinkingLevel = cfg?.thinkingLevel;
 		const isCurrent = CURRENT_MODEL_TOKENS.has(spec.toLowerCase());
@@ -707,7 +697,7 @@ export default function (pi: ExtensionAPI) {
 
 		const streamFn: CompactionStreamFn =
 			ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry);
-		const retry = SettingsManager.create(ctx.cwd).getRetrySettings();
+		const retry = createSessionSettingsManager(ctx).getRetrySettings();
 		const tryCompact = async (level: ThinkingLevel | undefined) =>
 			runCompact(
 				preparation as CompactionPreparation,
@@ -774,7 +764,7 @@ export default function (pi: ExtensionAPI) {
 
 			// status
 			if (arg === "status") {
-				const eff = effectiveCompactionModelCfg(ctx.cwd);
+				const eff = effectiveCompactionModelCfg(ctx);
 				const src = runtimeOverride ? "runtime override" : "settings.json default";
 				ctx.ui.notify(
 					`compaction-control: ${src} → model=${eff?.model ?? "current"}, thinkingLevel=${eff?.thinkingLevel ?? "(unset)"}`,
@@ -795,7 +785,7 @@ export default function (pi: ExtensionAPI) {
 
 			// direct set: /compaction-model <provider/model> | current
 			if (arg) {
-				const prev = effectiveCompactionModelCfg(ctx.cwd);
+				const prev = effectiveCompactionModelCfg(ctx);
 				runtimeOverride = { model: arg, thinkingLevel: prev?.thinkingLevel };
 				ctx.ui.notify(
 					`compaction-control: compaction model set to ${arg}${prev?.thinkingLevel ? ` @ ${prev.thinkingLevel}` : ""} (runtime override)`,
@@ -856,7 +846,7 @@ export default function (pi: ExtensionAPI) {
 		description:
 			"Show the active model, window, contextCap, and pi compatibility",
 		handler: async (_args, ctx) => {
-			const loaded = readSettings(ctx.cwd);
+			const loaded = readSettings(ctx);
 			const discoveryLines = [
 				`global ${join(getAgentDir(), "settings.json")}`,
 				`project ${join(ctx.cwd, CONFIG_DIR_NAME, "settings.json")}`,

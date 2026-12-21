@@ -36,6 +36,7 @@ type TestSettings = {
 	contextCap?: ContextCap;
 	compactionModel: { model: string };
 	compaction: { enabled: boolean; reserveTokens: number; keepRecentTokens: number };
+	retry?: { enabled?: boolean; maxRetries?: number; baseDelayMs?: number };
 };
 export interface PiSession {
 	call<T extends RpcCommand>(command: T): Promise<ResponseData<T["type"]>>;
@@ -53,7 +54,15 @@ const router = join(projectRoot, "tests/fixtures/router.ts");
 const piPackage = join(projectRoot, "node_modules/@earendil-works/pi-coding-agent/package.json");
 
 /** Start the installed Pi CLI against an isolated, local OpenAI-compatible provider. */
-export async function startPi(t: TestContext, { contextCap }: { contextCap?: ContextCap | null } = {}): Promise<PiSession> {
+export async function startPi(t: TestContext, {
+	contextCap, projectSettings, projectTrusted = false, retry, failSummaries = 0,
+}: {
+	contextCap?: ContextCap | null;
+	projectSettings?: Partial<TestSettings>;
+	projectTrusted?: boolean | null;
+	retry?: TestSettings["retry"];
+	failSummaries?: number;
+} = {}): Promise<PiSession> {
 	const root = await mkdtemp(join(tmpdir(), "pi-compaction-test-"));
 	const agentDir = join(root, "agent");
 	const cwd = join(root, "project");
@@ -65,6 +74,7 @@ export async function startPi(t: TestContext, { contextCap }: { contextCap?: Con
 	let server!: Server;
 	let stderr = "";
 	let protocolError: Error | undefined;
+	let summaryFailures = failSummaries;
 
 	// Register cleanup before starting external resources, even if setup fails.
 	t.after(async () => {
@@ -97,6 +107,12 @@ export async function startPi(t: TestContext, { contextCap }: { contextCap?: Con
 				const payload = JSON.parse(body) as ChatRequest;
 				requests.push(payload);
 				const summary = payload.model === "summary";
+				if (summary && summaryFailures > 0) {
+					summaryFailures--;
+					response.writeHead(503, { "content-type": "application/json" });
+					response.end(JSON.stringify({ error: { message: "temporary server error", type: "server_error" } }));
+					return;
+				}
 				const text = summary ? "Summary from dedicated model." : "Response from active model.";
 				const trigger = JSON.stringify(payload.messages).includes("TRIGGER_AUTO_COMPACTION");
 				const input = !summary && trigger ? 7500 : 1200;
@@ -135,14 +151,21 @@ export async function startPi(t: TestContext, { contextCap }: { contextCap?: Con
 		} }),
 		compactionModel: { model: "local/summary" },
 		compaction: { enabled: true, reserveTokens: 1000, keepRecentTokens: 100 },
+		...(retry ? { retry } : {}),
 	};
 	const saveSettings = () => writeFile(join(agentDir, "settings.json"), JSON.stringify(settings));
 	await saveSettings();
+	if (projectSettings) {
+		const projectDir = join(cwd, ".pi");
+		await mkdir(projectDir);
+		await writeFile(join(projectDir, "settings.json"), JSON.stringify(projectSettings));
+	}
 
 	const piManifest = JSON.parse(await readFile(piPackage, "utf8")) as { bin: string | { pi: string } };
 	const piCli = join(dirname(piPackage), typeof piManifest.bin === "string" ? piManifest.bin : piManifest.bin.pi);
 	child = spawn(process.execPath, [piCli, "--mode", "rpc", "--no-session", "--offline", "--agent-dir", agentDir,
-		"--no-approve", "--no-tools", "-e", extension, "-e", router, "--provider", "local", "--model", "active"], {
+		...(projectTrusted === null ? [] : [projectTrusted ? "--approve" : "--no-approve"]),
+		"--no-tools", "-e", extension, "-e", router, "--provider", "local", "--model", "active"], {
 		cwd,
 		env: { PATH: process.env.PATH, HOME: root, USERPROFILE: root, PI_CODING_AGENT_DIR: agentDir, TERM: "dumb", NO_COLOR: "1" },
 		stdio: ["pipe", "pipe", "pipe"],
