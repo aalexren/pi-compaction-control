@@ -1,7 +1,6 @@
 # pi-compaction-control
 
 [![npm version](https://img.shields.io/npm/v/pi-compaction-control?logo=npm)](https://www.npmjs.com/package/pi-compaction-control)
-[![npm license](https://img.shields.io/npm/l/pi-compaction-control)](./LICENSE)
 [![npm downloads](https://img.shields.io/npm/dm/pi-compaction-control)](https://www.npmjs.com/package/pi-compaction-control)
 [![GitHub Actions](https://github.com/aalexren/pi-compaction-control/actions/workflows/publish.yml/badge.svg)](https://github.com/aalexren/pi-compaction-control/actions/workflows/publish.yml)
 [![GitHub release](https://img.shields.io/github/v/release/aalexren/pi-compaction-control?logo=github)](https://github.com/aalexren/pi-compaction-control/releases)
@@ -417,4 +416,4 @@ Project config merges per top-level key over global — so you can tighten the c
 
 ## License
 
-MIT
+[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)
