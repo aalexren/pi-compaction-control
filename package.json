@@ -30,8 +30,9 @@
   "main": "./index.ts",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "check": "npm run typecheck && npm pack --dry-run",
-    "prepublishOnly": "npm run typecheck"
+    "test": "node --test",
+    "check": "npm run typecheck && npm test && npm pack --dry-run",
+    "prepublishOnly": "npm run typecheck && npm test"
   },
   "files": [
     "index.ts",

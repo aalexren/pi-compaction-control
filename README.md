@@ -338,6 +338,17 @@ Project settings override global extension keys per top-level key, so you can ti
 
 ---
 
+## Development
+
+```bash
+npm ci
+npm run check
+```
+
+The regression tests start the installed Pi CLI with an isolated local model provider. They cover model caps, catalog refreshes, routed models, reloads, and manual and automatic compaction without external network access or API credentials.
+
+---
+
 ## License
 
 [GNU Affero General Public License v3.0 only (AGPL-3.0-only)](./LICENSE)
