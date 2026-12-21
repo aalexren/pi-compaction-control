@@ -1,7 +1,7 @@
 {
   "name": "pi-compaction-control",
-  "version": "1.0.0",
-  "description": "Pi Coding Agent extension: granular per-model context-window hard cap + configurable compaction summariser model, all from settings.json.",
+  "version": "1.0.1",
+  "description": "Pi extension for per-model context-window caps and a configurable compaction model.",
   "license": "AGPL-3.0-only",
   "author": {
     "name": "Artёm Chernitsa",
