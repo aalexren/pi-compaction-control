@@ -133,6 +133,8 @@ Caps every matching model's effective `contextWindow` so auto-compaction fires a
 
 Models already at or below their target are skipped (idempotent). If the configured cap exceeds the model's native window, the effective cap is clamped down to native — see [Cap clamped to native window](#cap-clamped-to-native-window) below.
 
+Pi may refresh its model catalog after startup, so model listings can briefly show native windows. Caps are reapplied before a run and when switching models.
+
 **Examples**
 
 Cap everything at 256k:
@@ -285,11 +287,12 @@ The warning fires **only for the compaction model** (the model that will actuall
 | --- | --- |
 | `session_start` | Read config and cap matching models. No cap toast — use `/compaction-control-doctor` |
 | `resources_discover` | Re-cap (covers `/reload` and late model loads) |
+| `before_agent_start`, `agent_settled` | Reapply caps around runs after catalog refreshes |
 | `model_select` | Cap the newly selected model + re-sweep the registry |
-| `message_end` | Cap the model recorded on each assistant response before Pi checks its compaction threshold |
+| `message_end` | Reapply the cap to the provider of each assistant response before Pi checks its compaction threshold |
 | `session_before_compact` | If a specific `compactionModel.model` is set, run Pi's native `compact()` with it through the provider-aware model registry; otherwise defer to Pi's built-in behavior |
 
-The cap works by mutating `model.contextWindow` in Pi's in-memory model registry — including the actual model identified by the completed assistant response, which Pi 1.10 uses for its post-response compaction check. The extension uses Pi's native `compact()` and registered model stream for configured summariser models; otherwise Pi's built-in compaction behavior remains in control.
+The cap works by adjusting `model.contextWindow` in Pi's in-memory models. Pi 1.10 can create fresh catalog objects when resolving a routed model, so the extension also wraps matching providers' model lookups while it is loaded; it restores them on shutdown or reload. The extension uses Pi's native `compact()` and registered model stream for configured summariser models; otherwise Pi's built-in compaction behavior remains in control.
 
 ---
 

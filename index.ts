@@ -67,6 +67,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type {
 	Model,
+	Provider,
 	ThinkingLevel,
 } from "@earendil-works/pi-ai";
 
@@ -177,27 +178,27 @@ function capModel(
 	return target;
 }
 
-/** Apply caps across the registry. Returns [countCapped, details[]]. */
+/** Cap both Pi's available-model snapshot and its underlying model catalog. */
 function applyCaps(
-	modelRegistry: { getAvailable?: () => Model<any>[] },
+	modelRegistry: {
+		getAll: () => Model<any>[];
+		getAvailable: () => Model<any>[];
+	},
 	cfg: ContextCapConfig,
 	notify?: (msg: string, level: "info" | "warning" | "error") => void,
-): [number, string[]] {
-	const models = modelRegistry.getAvailable?.() ?? [];
-	let capped = 0;
-	const details: string[] = [];
+): void {
 	const shouldNotify = cfg.notify ?? DEFAULT_CONTEXT_CAP.notify;
-	for (const model of models) {
+	for (const model of modelRegistry.getAvailable()) {
 		const before = model.contextWindow;
 		const target = capModel(model, cfg);
-		if (target !== undefined) {
-			capped++;
-			const line = `${model.provider}/${model.id} ${before.toLocaleString()} -> ${target.toLocaleString()}`;
-			details.push(line);
-			if (shouldNotify && notify) notify(`compaction-control: ${line}`, "info");
+		if (target !== undefined && shouldNotify && notify) {
+			notify(
+				`compaction-control: ${model.provider}/${model.id} ${before.toLocaleString()} -> ${target.toLocaleString()}`,
+				"info",
+			);
 		}
 	}
-	return [capped, details];
+	for (const model of modelRegistry.getAll()) capModel(model, cfg);
 }
 
 // ─────────────────────── compaction model logic ────────────────────────────
@@ -515,6 +516,59 @@ function reportCapabilities(
 
 // ─────────────────────────────── extension ─────────────────────────────────
 export default function (pi: ExtensionAPI) {
+	// Pi's composed providers may construct fresh model objects on each lookup.
+	// Wrap their catalog reads so routed physical models retain the configured cap.
+	const providers = new Map<string, {
+		provider: Provider;
+		original: Provider["getModels"];
+		wrapped: Provider["getModels"];
+	}>();
+	let activeCapConfig: ContextCapConfig = DEFAULT_CONTEXT_CAP;
+	let active = true;
+
+	const wrapProvider = (
+		registry: { getProvider: (id: string) => Provider | undefined },
+		id: string,
+	) => {
+		const provider = registry.getProvider(id);
+		const previous = providers.get(id);
+		if (!provider || (previous?.provider === provider && provider.getModels === previous.wrapped)) return;
+		if (previous && previous.provider.getModels === previous.wrapped) {
+			previous.provider.getModels = previous.original;
+		}
+		const original = provider.getModels;
+		const wrapped: Provider["getModels"] = function (this: Provider) {
+			const models = original.call(this);
+			if (active) for (const model of models) capModel(model, activeCapConfig);
+			return models;
+		};
+		provider.getModels = wrapped;
+		providers.set(id, { provider, original, wrapped });
+	};
+
+	const wrapMatchingProviders = (
+		registry: {
+			getAll: () => Model<any>[];
+			getProvider: (id: string) => Provider | undefined;
+		},
+		cfg: ContextCapConfig,
+	) => {
+		activeCapConfig = cfg;
+		const ids = new Set<string>();
+		for (const model of registry.getAll()) {
+			if (targetCapFor(model, cfg) !== undefined) ids.add(model.provider);
+		}
+		for (const id of ids) wrapProvider(registry, id);
+	};
+
+	pi.on("session_shutdown", () => {
+		active = false;
+		for (const { provider, original, wrapped } of providers.values()) {
+			if (provider.getModels === wrapped) provider.getModels = original;
+		}
+		providers.clear();
+	});
+
 	// Cap on session start + resource discovery (covers initial load + /reload).
 	// IMPORTANT: must cap ctx.model (the active model = agent's this.model) directly,
 	// not just sweep modelRegistry.getAvailable() — the agent's shouldCompact() reads
@@ -528,6 +582,7 @@ export default function (pi: ExtensionAPI) {
 		cwd: string;
 	}) => {
 		const cfg = readConfig(ctx.cwd).contextCap ?? DEFAULT_CONTEXT_CAP;
+		wrapMatchingProviders(ctx.modelRegistry, cfg);
 		// Cap silently. Startup toasts used to print the active window, which
 		// looked like a configured cap even when settings.json was never found.
 		// Discovery and the effective cap are on /compaction-control-doctor.
@@ -554,20 +609,37 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", (_event, ctx) => applyOnStart(ctx));
 	pi.on("resources_discover", (_event, ctx) => applyOnStart(ctx));
 
-	// Re-cap when the active model changes (new model may have a fresh native window).
+	// Pi can replace catalog models while online refreshes or runs are in progress.
+	const reapplyCaps = (ctx: {
+		modelRegistry: {
+			getAll: () => Model<any>[];
+			getAvailable: () => Model<any>[];
+			getProvider: (id: string) => Provider | undefined;
+		};
+		model?: Model<any>;
+		cwd: string;
+	}) => {
+		const cfg = readConfig(ctx.cwd).contextCap ?? DEFAULT_CONTEXT_CAP;
+		wrapMatchingProviders(ctx.modelRegistry, cfg);
+		if (ctx.model) capModel(ctx.model, cfg);
+		applyCaps(ctx.modelRegistry, cfg);
+	};
+	pi.on("before_agent_start", (_event, ctx) => reapplyCaps(ctx));
+	pi.on("agent_settled", (_event, ctx) => reapplyCaps(ctx));
+
 	pi.on("message_end", (event, ctx) => {
 		const message = event.message;
 		if (message.role !== "assistant") return;
-		// Pi 1.10's post-response compaction check uses the model recorded on the
-		// assistant message, which can differ from ctx.model for routed models.
+		// Pi checks the physical response model, which may be a newly created copy.
+		const cfg = readConfig(ctx.cwd).contextCap ?? DEFAULT_CONTEXT_CAP;
+		activeCapConfig = cfg;
 		const model = ctx.modelRegistry.find(message.provider, message.model);
 		if (!model) return;
-		capModel(
-			model,
-			readConfig(ctx.cwd).contextCap ?? DEFAULT_CONTEXT_CAP,
-		);
+		if (targetCapFor(model, cfg) !== undefined) wrapProvider(ctx.modelRegistry, message.provider);
+		capModel(model, cfg);
 	});
 
+	// Re-cap when the active model changes (new model may have a fresh native window).
 	pi.on("model_select", (event, ctx) => {
 		const cfg = readConfig(ctx.cwd).contextCap ?? DEFAULT_CONTEXT_CAP;
 		const model = event.model;
@@ -582,6 +654,7 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.notify(`compaction-control: ${switchNotice(model, cfg)}`, "info");
 		}
 		// Re-sweep in case switching providers surfaced new models.
+		wrapMatchingProviders(ctx.modelRegistry, cfg);
 		applyCaps(ctx.modelRegistry, cfg, ctx.hasUI ? ctx.ui.notify : undefined);
 		// Re-validate: a model switch can change maxTokens/thinking and break compaction.
 		validateCompactionConfig(ctx);
