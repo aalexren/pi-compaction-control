@@ -12,7 +12,7 @@ on:
 
 permissions:
   id-token: write # required for OIDC trusted publishing
-  contents: read
+  contents: write # required to create the GitHub release
 
 jobs:
   publish:
@@ -36,3 +36,9 @@ jobs:
           node --version
           npm --version
           npm publish --provenance --access public
+
+      - name: Create GitHub release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
