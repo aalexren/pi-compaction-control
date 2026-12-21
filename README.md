@@ -15,7 +15,7 @@ What you get:
 
 - Caps oversized context windows so auto-compaction fires earlier — at `cap − reserveTokens` instead of the model's native (often huge) window.
 - Optionally picks a cheaper/faster model to run the compaction summary.
-- Works out of the box with sensible defaults (256k cap, all models) — nothing to set if that's all you want.
+- Context caps are opt-in: set `contextCap` explicitly for the models you want to limit.
 
 ---
 
@@ -84,7 +84,7 @@ After installing, **restart Pi** (or run `/reload`).
 
 ## ⚙️ Configure
 
-All config lives in Pi's own settings files. Global is `<agent-dir>/settings.json`, where `<agent-dir>` is `$PI_CODING_AGENT_DIR` if set (including `~/...`) and `~/.pi/agent` otherwise. Project is `<project>/.pi/settings.json` and overrides global per top-level key. `PI_CODING_AGENT_DIR` does not move the project file.
+All config lives in Pi's own settings files. Global is `<agent-dir>/settings.json`, where `<agent-dir>` is `$PI_CODING_AGENT_DIR` if set (including `~/...`) and `~/.pi/agent` otherwise. Project is `<project>/.pi/settings.json`; Pi deep-merges built-in settings, while extension settings such as `contextCap` and `compactionModel` override globally configured values per top-level key. `PI_CODING_AGENT_DIR` does not move the project file.
 
 ### 1. Built-in compaction (Pi core)
 
@@ -183,9 +183,8 @@ Follows Pi's `{ model, thinkingLevel }` convention.
 When a specific model is configured, the extension:
 
 1. Resolves it via `modelRegistry.find(provider, modelId)`.
-2. Pulls auth via `modelRegistry.getApiKeyAndHeaders(model)`.
-3. Calls Pi's exported `compact()` with the preparation, model, auth, and optional `thinkingLevel`.
-4. Returns the `CompactionResult` from `session_before_compact`.
+2. Calls Pi's exported `compact()` with Pi's `modelRegistry.streamSimple()` provider-aware stream and optional `thinkingLevel`.
+3. Returns the `CompactionResult` from `session_before_compact`.
 
 On any failure (model not found, auth error, `compact()` throws), control falls back to Pi's default (active model) — compaction never breaks.
 
@@ -221,6 +220,7 @@ Pi already ships context/compaction controls in `settings.json` — you may not 
 | `compaction.enabled` | `true` | Enable auto-compaction (disable with `false`; `/compact` still works manually) |
 | `compaction.reserveTokens` | `16384` | Tokens to reserve for the LLM response — auto-compaction fires when `contextTokens > contextWindow - reserveTokens` |
 | `compaction.keepRecentTokens` | `20000` | Recent tokens to keep verbatim (not summarized) |
+| `compaction.modelOverrides["provider/modelId"]` | *(unset)* | Per-model `reserveTokens` and `keepRecentTokens` overrides |
 
 Auto-compaction trigger (Pi core):
 
@@ -239,112 +239,33 @@ This extension adds exactly those two missing pieces. The built-in `compaction.*
 
 ## 🧮 How compaction now behaves
 
-Four numbers decide when compaction fires, how much it keeps, and how big the summary can be:
+Pi 1.10 uses the context window, effective reserve, and `keepRecentTokens` to decide when compaction fires and what it keeps:
 
 ```text
-trigger        =  contextWindow − reserveTokens     ← when compaction fires
-summaryBudget  =  min(0.8 × reserveTokens, maxOutput)  ← how big the summary can be
-keepRecent     =  keepRecentTokens                   ← verbatim context kept
+trigger           = contextWindow − reserveTokens  ← when compaction fires
+keepRecent        = keepRecentTokens                ← recent context kept verbatim
+summary maxOutput = summariser model.maxTokens      ← output limit in Pi 1.10
 
-after compaction:  context ≈ summary + keepRecent   (summary REPLACES old context)
+after compaction: context ≈ summary + keepRecent
 ```
 
-`0.8` is pi's factor (it reserves 20% of `reserveTokens` for the compaction prompt overhead). `maxOutput` is the summariser model's max output (provider-side, e.g. 8,192 for a small-output model, 192,000 for a big-output one).
+`reserveTokens` controls the trigger only; Pi 1.10 no longer uses it to cap summary output. The output limit comes from the selected summariser model's `maxTokens` (subject to provider limits). `compaction.modelOverrides["provider/modelId"]` can set `reserveTokens` and `keepRecentTokens` for an individual conversation model.
 
-With the defaults (`cap = 256000`, `reserve = 32768`, `keepRecent = 30000`, small-output summariser `maxOutput = 8192`):
+To avoid immediately triggering another compaction, the resulting summary plus the kept context should remain below the trigger:
 
 ```text
-trigger       = 256000 − 32768   = 223232
-summaryBudget = min(26214, 8192) = 8192   ← output is the bottleneck, not reserve
-keepRecent    = 30000
-after compact ≈ 8192 + 30000   = 38192   ← below 223232 ✓ (185K of headroom)
+summary + keepRecentTokens < contextWindow − reserveTokens
 ```
 
-### The no-loop constraint
-
-Compaction must leave context **below** the trigger, or it re-fires immediately in a loop:
-
-```text
-summary + keepRecent  <  trigger
-summary + keepRecent  <  cap − reserve
-```
-
-Substituting the worst case (full summary budget):
-
-```text
-keepRecent  <  cap − reserve − summaryBudget
-keepRecent  <  cap − reserve − min(0.8 × reserve, maxOutput)
-```
-
-This is a strict inequality — there is no fixed "safe margin". The headroom is whatever is left over; you just need the sum strictly below the trigger.
-
-### Two regimes
-
-Which term bottlenecks the summary depends on the model's `maxOutput`:
-
-| Regime | When | summaryBudget | keepRecent must be < |
-| --- | --- | --- | --- |
-| Small-output model | `maxOutput ≤ 0.8 × reserve` | `maxOutput` | `cap − reserve − maxOutput` |
-| Big-output model | `maxOutput > 0.8 × reserve` | `0.8 × reserve` | `cap − 1.8 × reserve` |
-
-**Small-output model** (e.g. `maxOutput = 8192`): the output cap bottlenecks the summary, so `reserve` only affects the trigger — you can raise it freely without growing the summary. Lots of room for `keepRecent`.
-
-**Big-output model** (e.g. 192K-output model): `reserve` bottlenecks the summary, so raising `reserve` is *doubly expensive* — it shrinks the trigger **and** grows the summary. `keepRecent` gets squeezed from both sides.
-
-### Big-output model, cap = 200000, reserve = 100000
-
-```text
-trigger       = 200000 − 100000  = 100000
-summaryBudget = min(80000, 192000) = 80000   ← reserve is the bottleneck
-keepRecent    must be <  100000 − 80000 = 20000
-```
-
-You can keep at most **20K** verbatim — the summary ate the rest. Raise `reserve` to 110000 and it gets worse:
-
-```text
-trigger       = 90000
-summaryBudget = min(88000, 192000) = 88000
-keepRecent    <  90000 − 88000 = 2000   ← almost nothing kept verbatim
-```
-
-### The hard ceiling on `reserve`
-
-With a big-output model, `reserve` has a hard ceiling — past it, the summary alone exceeds the trigger and **no `keepRecent` works** (not even 0):
-
-```text
-1.8 × reserve  <  cap          (big-output regime, keepRecent = 0)
-reserve        <  cap ÷ 1.8
-```
-
-For `cap = 200000`: `reserve < 111111`. At `reserve = 112000`, `summaryBudget = 89600` but `trigger = 88000` — the summary alone re-triggers compaction in an infinite loop.
-
-### What to do when the summary is too big
-
-If you're hitting the ceiling (summary approaches the trigger), you have three options — pick based on what you can spare:
-
-| Option | Effect | Tradeoff |
-| --- | --- | --- |
-| Lower `reserve` | Smaller summary, bigger trigger, more `keepRecent` room | Less detail preserved in the summary |
-| Raise `cap` (up to native window) | More total room for everything | Compaction fires later; longer context before summarising |
-| Accept tiny `keepRecent` | Keeps the big summary | Almost nothing verbatim; the model relies on the summary alone |
-
-You cannot have all three of big summaries, big `keepRecent`, and a low `cap`. The extension can't relax this — it's arithmetic.
+As a conservative estimate, use the summariser model's `maxTokens` in place of `summary`; actual summaries are often shorter. If the estimate is too close, choose a summariser with a smaller output limit, reduce `keepRecentTokens`, or increase the context cap (up to the model's native window). Raising `reserveTokens` moves the trigger earlier but does not reduce the summary output limit.
 
 ### Choosing values
 
 | Goal | Tune | Effect |
 | --- | --- | --- |
 | Fire sooner (compact more often) | Lower `cap` or raise `reserve` | Less working context between compactions |
-| Keep more recent context | Raise `keepRecent` (lower `reserve` on big-output models) | More verbatim turns preserved |
-| Bigger summaries | Raise `reserve` (only helps if `maxOutput > 0.8 × reserve`) | Up to `0.8 × reserve`; squeezes `keepRecent` |
+| Keep more recent context | Raise `keepRecent` | More verbatim turns preserved |
 | Later compaction (more working room) | Raise `cap` | More context before summarising |
-
-**Sanity check before shipping** — verify the no-loop constraint holds:
-
-```text
-summaryBudget = min(0.8 × reserve, maxOutput)
-keepRecent    < cap − reserve − summaryBudget   (must be > 0, ideally with headroom)
-```
 
 ### Cap clamped to native window
 
@@ -358,8 +279,6 @@ This is informational — the clamp is the correct behavior (the model was alrea
 
 The warning fires **only for the compaction model** (the model that will actually summarise your context), not for every model in the registry. It fires on session start, on model switch, and when you set a compaction model via `/compaction-model` — once per model per session (no spam on `/reload`).
 
----
-
 ## 🔧 What it does (mechanism)
 
 | Event | Action |
@@ -367,9 +286,10 @@ The warning fires **only for the compaction model** (the model that will actuall
 | `session_start` | Read config and cap matching models. No cap toast — use `/compaction-control-doctor` |
 | `resources_discover` | Re-cap (covers `/reload` and late model loads) |
 | `model_select` | Cap the newly selected model + re-sweep the registry |
-| `session_before_compact` | If a specific `compactionModel.model` is set, run pi's native `compact()` with it; otherwise notify and defer to pi's default |
+| `message_end` | Cap the model recorded on each assistant response before Pi checks its compaction threshold |
+| `session_before_compact` | If a specific `compactionModel.model` is set, run Pi's native `compact()` with it through the provider-aware model registry; otherwise defer to Pi's built-in behavior |
 
-The cap works by mutating `model.contextWindow` in Pi's in-memory model registry — the same mechanism [pi-context-cap](https://github.com/AlexWootton/pi-context-cap) uses. Everything else in Pi's compaction machinery (summariser model unless overridden, prompt, recovery flow, `/compact`, `session_before_compact` hooks) is unchanged.
+The cap works by mutating `model.contextWindow` in Pi's in-memory model registry — including the actual model identified by the completed assistant response, which Pi 1.10 uses for its post-response compaction check. The extension uses Pi's native `compact()` and registered model stream for configured summariser models; otherwise Pi's built-in compaction behavior remains in control.
 
 ---
 
@@ -404,13 +324,14 @@ Drop a `<project>/.pi/settings.json` with only the keys you want to override:
 }
 ```
 
-Project config merges per top-level key over global — so you can tighten the cap for a specific repo without touching the global file.
+Project settings override global extension keys per top-level key, so you can tighten the cap for a specific repo without touching the global file. Pi deep-merges its built-in settings, including per-model compaction overrides.
 
 ---
 
 ## 📋 Requirements
 
-- Pi Coding Agent `>= 0.87.0` (uses the `compact()` export, `session_before_compact`, and `modelRegistry.getApiKeyAndHeaders()`)
+- Pi Coding Agent `^1.10.0` (uses `compact()`, `session_before_compact`, assistant response model metadata, and `modelRegistry.streamSimple()`)
+- Node.js `>= 22.19.0` (required by Pi 1.10)
 
 ---
 

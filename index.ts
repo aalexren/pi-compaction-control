@@ -39,11 +39,11 @@
  * - "current" / "default" / unset → pi's default: compact with the active
  *   conversation model. The extension does nothing in session_before_compact.
  * - a specific "provider/modelId" → the extension resolves it, calls pi's own
- *   exported compact() with that model, and returns the result. Pi's native
- *   prompts, cut-point logic, file-operation tracking, and iterative summary
- *   updates are all preserved (we reuse pi's compact(), not a custom prompt).
- *   If the configured model can't be resolved or compaction fails, control
- *   falls back to pi (active model).
+ *   exported compact() with that model and Pi's model-registry stream function,
+ *   and returns the result. Pi's native prompts, cut-point logic, file-operation
+ *   tracking, provider configuration, and iterative summary updates are preserved.
+ *   If the configured model can't be resolved or compaction fails, control falls
+ *   back to pi (active model).
  *
  * ─────────────── built-in (still in settings.json, not here) ────────────
  *   compaction.reserveTokens    = 32768
@@ -67,11 +67,11 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type {
 	Model,
-	ProviderHeaders,
 	ThinkingLevel,
 } from "@earendil-works/pi-ai";
 
 type CompactionPreparation = SessionBeforeCompactEvent["preparation"];
+type CompactionStreamFn = NonNullable<Parameters<typeof compact>[7]>;
 
 // ─────────────────────────── defaults (fallback) ───────────────────────────
 // No implicit cap: if cap/matchPatterns/models are unset in settings, the
@@ -95,23 +95,16 @@ interface CompactionModelConfig {
 	model?: string;
 	thinkingLevel?: ThinkingLevel;
 }
-interface CompactionCoreSettings {
-	reserveTokens?: number;
-	keepRecentTokens?: number;
-	enabled?: boolean;
-}
 interface ResolvedConfig {
 	contextCap?: ContextCapConfig;
 	compactionModel?: CompactionModelConfig;
-	compaction?: CompactionCoreSettings;
 }
 
 // ─────────────────────────── config reading ────────────────────────────────
-// SettingsManager is pi's settings loader (present since 0.87.0). It already
-// honours PI_CODING_AGENT_DIR, tilde expansion, CONFIG_DIR_NAME, and BOM.
-// Extension keys are not on the Settings type; they survive on the loaded
-// objects. Project still wins per top-level key — do not use the deep-merged
-// view, which 0.87 does not even expose (no getSettings()).
+// SettingsManager is Pi's settings loader. It honours PI_CODING_AGENT_DIR,
+// tilde expansion, CONFIG_DIR_NAME, and BOM. Extension keys survive on the
+// loaded objects. Project wins per top-level extension key, so keep this
+// explicit merge instead of the recursively merged built-in settings view.
 function readSettings(cwd: string): {
 	global: ResolvedConfig;
 	project: ResolvedConfig;
@@ -129,9 +122,6 @@ function readSettings(cwd: string): {
 		}
 		if (merged.compactionModel && typeof merged.compactionModel === "object") {
 			config.compactionModel = merged.compactionModel;
-		}
-		if (merged.compaction && typeof merged.compaction === "object") {
-			config.compaction = merged.compaction;
 		}
 		return {
 			global,
@@ -226,9 +216,8 @@ function resolveModel(
 }
 
 // ─────────────────────── startup config validation ──────────────────────────
-// Pi's compact() caps the summary at maxTokens = min(0.8 * reserveTokens, model.maxTokens).
-// If that budget is too small for the configured thinking level, compaction will fail
-// at runtime. Validate proactively and warn with concrete suggestions.
+// Pi 1.10's compact() uses the summariser model's output limit; reserveTokens only
+// controls the compaction trigger and no longer caps summary output.
 const MIN_SUMMARY_TOKENS = 1500; // floor for a useful summary after thinking
 const HIGH_THINKING_LEVELS = new Set(["high", "xhigh", "max"]);
 
@@ -253,16 +242,11 @@ function validateCompactionConfig(ctx: {
 	const model = isCurrent ? ctx.model : resolveModel(ctx.modelRegistry, spec);
 	if (!model) return; // can't validate without a model; resolve errors handled elsewhere
 
-	const reserveTokens = readConfig(ctx.cwd).compaction?.reserveTokens ?? 16384;
-	const summaryBudget = Math.min(
-		Math.floor(0.8 * reserveTokens),
-		model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY,
-	);
+	const maxOutput = model.maxTokens;
 	const notify = (msg: string) =>
 		ctx.ui.notify(`compaction-control: ${msg}`, "warning");
 
-	// (0) Cap exceeds native — the compaction model's configured cap is above
-	// its native context window, so the cap is clamped down (no effect).
+	// (0) Cap exceeds the compaction model's native context window, so it has no effect.
 	const capCfg = readConfig(ctx.cwd).contextCap ?? DEFAULT_CONTEXT_CAP;
 	const capTarget = targetCapFor(model, capCfg);
 	if (
@@ -276,27 +260,21 @@ function validateCompactionConfig(ctx: {
 		);
 	}
 
-	// (1) Budget too small for any summary — suggest raising reserveTokens.
-	if (summaryBudget < MIN_SUMMARY_TOKENS) {
-		const minReserve = Math.ceil(MIN_SUMMARY_TOKENS / 0.8);
-		if (model.maxTokens > 0 && model.maxTokens < MIN_SUMMARY_TOKENS) {
-			notify(
-				`${model.provider}/${model.id} maxOutput=${model.maxTokens} is too small for a summary. Use a model with larger output (e.g. grok-4.5: 500000).`,
-			);
-		} else {
-			notify(
-				`summary budget ${summaryBudget} = min(0.8×reserve=${reserveTokens}, maxOut=${model.maxTokens}) is below ${MIN_SUMMARY_TOKENS}. Set compaction.reserveTokens >= ${minReserve}.`,
-			);
-		}
+	// (1) Pi 1.10 caps summary output by the summariser model's maxTokens.
+	if (maxOutput > 0 && maxOutput < MIN_SUMMARY_TOKENS) {
+		notify(
+			`${model.provider}/${model.id} maxOutput=${maxOutput} is small for a summary. Use a model with a larger output limit.`,
+		);
 		return;
 	}
 
-	// (2) Reasoning model + high thinking + tight budget → likely truncation.
+	// (2) Reasoning model + high thinking + tight output limit → likely truncation.
 	if (
 		model.reasoning &&
 		thinkingLevel &&
 		HIGH_THINKING_LEVELS.has(thinkingLevel) &&
-		summaryBudget < 6000
+		maxOutput > 0 &&
+		maxOutput < 6000
 	) {
 		const bigger = (
 			ctx.modelRegistry.getAvailable?.() as Model<any>[] | undefined
@@ -307,7 +285,7 @@ function validateCompactionConfig(ctx: {
 			? `or switch to ${bigger.provider}/${bigger.id} (maxOutput=${bigger.maxTokens.toLocaleString()})`
 			: "or switch to a model with larger output";
 		notify(
-			`${model.provider}/${model.id} maxOutput=${model.maxTokens.toLocaleString()}, summary budget ${summaryBudget.toLocaleString()} with ${thinkingLevel} thinking may truncate. Set compactionModel.thinkingLevel="minimal" ${suggest}.`,
+			`${model.provider}/${model.id} maxOutput=${maxOutput.toLocaleString()} with ${thinkingLevel} thinking may truncate the summary. Set compactionModel.thinkingLevel="minimal" ${suggest}.`,
 		);
 	}
 }
@@ -327,28 +305,15 @@ function effectiveCompactionModelCfg(
 	return runtimeOverride ?? readConfig(cwd).compactionModel;
 }
 
-function normalizeHeaders(
-	headers: ProviderHeaders | undefined,
-): Record<string, string> | undefined {
-	if (!headers) return undefined;
-	const normalized = Object.entries(headers).filter(
-		(entry): entry is [string, string] => typeof entry[1] === "string",
-	);
-	return normalized.length > 0 ? Object.fromEntries(normalized) : undefined;
-}
-
-/** Run pi's native compact() with a resolved model + auth. Returns CompactionResult or throws. */
+/** Run Pi's native compact() with Pi's configured model registry stream. */
 async function runCompact(
 	preparation: CompactionPreparation,
 	resolved: Model<any>,
-	auth: {
-		apiKey?: string;
-		headers?: Record<string, string>;
-		env?: Record<string, string>;
-	},
 	customInstructions: string | undefined,
 	signal: AbortSignal,
 	thinkingLevel: ThinkingLevel | undefined,
+	streamFn: CompactionStreamFn,
+	retry: Parameters<typeof compact>[9],
 ): Promise<CompactionResult> {
 	// Defensive wrapper: pi's compact() has 12 positional params and no stable
 	// contract. If the signature changes on a pi update, throw a clear error the
@@ -359,13 +324,14 @@ async function runCompact(
 	return compact(
 		preparation,
 		resolved,
-		auth.apiKey,
-		auth.headers,
+		undefined,
+		undefined,
 		customInstructions,
 		signal,
 		thinkingLevel,
+		streamFn,
 		undefined,
-		auth.env,
+		retry,
 	);
 }
 
@@ -378,7 +344,7 @@ interface CapabilityReport {
 	activeModelMutable: boolean; // mutating ctx.model.contextWindow persists (cap-trigger fix)
 	registryModelsMutable: boolean; // mutating registry model objects persists (sweep)
 	compactExported: boolean; // compact() is importable and callable
-	authShapeOk: boolean; // getApiKeyAndHeaders() returns {ok, apiKey, headers, env}
+	registryStreamAvailable: boolean; // modelRegistry.streamSimple() routes configured providers
 	preparationShapeOk: boolean; // event.preparation has firstKeptEntryId/tokensBefore
 }
 
@@ -394,7 +360,7 @@ async function probeCapabilities(ctx: {
 		activeModelMutable: false,
 		registryModelsMutable: false,
 		compactExported: typeof compact === "function",
-		authShapeOk: false,
+		registryStreamAvailable: false,
 		preparationShapeOk: false,
 	};
 
@@ -425,21 +391,9 @@ async function probeCapabilities(ctx: {
 		/* frozen */
 	}
 
-	// Probe 3: getApiKeyAndHeaders() return shape.
-	try {
-		const m = ctx.model ?? ctx.modelRegistry.getAvailable?.()?.[0];
-		if (m) {
-			const auth = await ctx.modelRegistry.getApiKeyAndHeaders(m);
-			report.authShapeOk =
-				typeof auth === "object" &&
-				auth !== null &&
-				"ok" in auth &&
-				(auth.ok ? typeof auth : true) &&
-				(!auth.ok || ("apiKey" in auth && "headers" in auth && "env" in auth));
-		}
-	} catch {
-		/* shape changed */
-	}
+	// Probe 3: custom/provider-aware model streaming is available.
+	report.registryStreamAvailable =
+		typeof ctx.modelRegistry.streamSimple === "function";
 
 	// Probe 4: preparation shape — can't fully probe without a compaction event,
 	// but we can check the type exists via a lightweight structural hint. Mark
@@ -517,7 +471,13 @@ function reportCapabilities(
 	brief = "",
 	silentOnOk = false,
 ): boolean {
-	if (!hasUI) return report.activeModelMutable && report.compactExported;
+	if (!hasUI)
+		return (
+			report.activeModelMutable &&
+			report.registryModelsMutable &&
+			report.compactExported &&
+			report.registryStreamAvailable
+		);
 	const failures: string[] = [];
 	if (!report.compactExported)
 		failures.push("compact() export missing — compaction-model path disabled");
@@ -529,9 +489,9 @@ function reportCapabilities(
 		failures.push(
 			"registry models are frozen — contextCap sweep is display-only",
 		);
-	if (!report.authShapeOk)
+	if (!report.registryStreamAvailable)
 		failures.push(
-			"getApiKeyAndHeaders() shape changed — compaction-model auth may fail",
+			"modelRegistry.streamSimple() unavailable — compaction-model path disabled",
 		);
 	const suffix = brief ? ` — ${brief}` : "";
 	if (failures.length === 0) {
@@ -595,6 +555,19 @@ export default function (pi: ExtensionAPI) {
 	pi.on("resources_discover", (_event, ctx) => applyOnStart(ctx));
 
 	// Re-cap when the active model changes (new model may have a fresh native window).
+	pi.on("message_end", (event, ctx) => {
+		const message = event.message;
+		if (message.role !== "assistant") return;
+		// Pi 1.10's post-response compaction check uses the model recorded on the
+		// assistant message, which can differ from ctx.model for routed models.
+		const model = ctx.modelRegistry.find(message.provider, message.model);
+		if (!model) return;
+		capModel(
+			model,
+			readConfig(ctx.cwd).contextCap ?? DEFAULT_CONTEXT_CAP,
+		);
+	});
+
 	pi.on("model_select", (event, ctx) => {
 		const cfg = readConfig(ctx.cwd).contextCap ?? DEFAULT_CONTEXT_CAP;
 		const model = event.model;
@@ -650,18 +623,6 @@ export default function (pi: ExtensionAPI) {
 			return; // fallback to pi default
 		}
 
-		// Auth for the resolved model.
-		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(resolved);
-		if (!auth.ok) {
-			if (ctx.hasUI) {
-				ctx.ui.notify(
-					`compaction-control: auth failed for ${resolved.provider}/${resolved.id} — falling back`,
-					"warning",
-				);
-			}
-			return;
-		}
-
 		const { preparation, customInstructions, signal } = event;
 		if (ctx.hasUI) {
 			const lvl = thinkingLevel ? ` @ ${thinkingLevel}` : "";
@@ -671,14 +632,18 @@ export default function (pi: ExtensionAPI) {
 			);
 		}
 
+		const streamFn: CompactionStreamFn =
+			ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry);
+		const retry = SettingsManager.create(ctx.cwd).getRetrySettings();
 		const tryCompact = async (level: ThinkingLevel | undefined) =>
 			runCompact(
 				preparation as CompactionPreparation,
 				resolved,
-				{ apiKey: auth.apiKey, headers: normalizeHeaders(auth.headers), env: auth.env },
 				customInstructions,
 				signal,
 				level,
+				streamFn,
+				retry,
 			);
 
 		try {
@@ -844,7 +809,7 @@ export default function (pi: ExtensionAPI) {
 				`compact() exported: ${report.compactExported ? "✓" : "✗"}`,
 				`ctx.model mutable (cap trigger): ${report.activeModelMutable ? "✓" : "✗"}`,
 				`registry models mutable (sweep): ${report.registryModelsMutable ? "✓" : "✗"}`,
-				`getApiKeyAndHeaders() shape: ${report.authShapeOk ? "✓" : "✗"}`,
+				`registry streamSimple(): ${report.registryStreamAvailable ? "✓" : "✗"}`,
 				`preparation shape: ${report.preparationShapeOk ? "✓" : "? (heuristic)"}`,
 				ok
 					? "overall: ✓ all critical probes passed"
