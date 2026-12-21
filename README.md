@@ -416,4 +416,6 @@ Project config merges per top-level key over global — so you can tighten the c
 
 ## License
 
-[MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)
+[GNU Affero General Public License v3.0 only (AGPL-3.0-only)](./LICENSE)
+
+Earlier MIT grants for prior revisions remain unaffected; this change does not revoke them.
